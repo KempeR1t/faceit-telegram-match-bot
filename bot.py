@@ -33,7 +33,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 BASE_DIR = Path(__file__).resolve().parent
 FACEIT_API_BASE = "https://open.faceit.com/data/v4"
 FACEIT_WEB_BASE = "https://www.faceit.com"
@@ -1131,6 +1131,10 @@ def build_scoreboard_client(
     )
 
 
+class TelegramMessageNotFound(Exception):
+    """Telegram confirmed that the original edit target no longer exists."""
+
+
 class TelegramClient:
     def __init__(
         self,
@@ -1194,6 +1198,12 @@ class TelegramClient:
             LOGGER.error("Telegram returned invalid JSON.")
             return None
 
+        if (method == "editMessageText" and response.status_code == 400
+                and isinstance(result, dict) and result.get("ok") is False
+                and str(result.get("description", "")).strip().lower() in {
+                    "bad request: message to edit not found", "message to edit not found",
+                }):
+            raise TelegramMessageNotFound(message_id)
         # An edit may have succeeded before a previous HTTP response was lost.
         if (method == "editMessageText" and response.status_code == 400
                 and isinstance(result, dict)
@@ -1556,7 +1566,15 @@ def update_pending_messages(
             for pid, rating in ratings.items() if pid in item["players"]
         }
         if text != item["last_text"]:
-            if not telegram.edit_message(item["message_id"], text, chat_id=item["chat_id"]):
+            try:
+                edited = telegram.edit_message(item["message_id"], text, chat_id=item["chat_id"])
+            except TelegramMessageNotFound:
+                del pending[match_id]
+                save_state(config.state_file, state)
+                LOGGER.info("Stopped updates for missing Telegram message %s, match %s.",
+                            item["message_id"], match_id)
+                continue
+            if not edited:
                 save_state(config.state_file, state)
                 success = False
                 continue

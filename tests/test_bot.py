@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from bot import (
     Config,
     PENDING_MESSAGES_KEY,
+    SENT_MATCHES_KEY,
     StateError,
     ConfigurationError,
     FaceitRating,
@@ -848,6 +849,30 @@ class PendingMessageTests(unittest.TestCase):
         self.run_at(10000)
         self.assertNotIn("рассчитываются", self.telegram.messages[0])
         self.assertNotIn(PENDING_MESSAGES_KEY, load_state(self.path)[0])
+
+    def test_missing_telegram_message_stops_edits_without_resending(self):
+        self.assertEqual(self.run_at(10000), 0)
+        session = FakeHTTPSession([FakeResponse(400, {
+            "ok": False, "description": "Bad Request: message to edit not found",
+        })])
+        self.telegram = TelegramClient(session, "test-token", "123", 15)
+        self.assertEqual(self.run_at(24400), 0)
+        self.assertEqual(self.run_at(24700), 0)
+        state, _ = load_state(self.path)
+        self.assertEqual(state[PENDING_MESSAGES_KEY], {})
+        self.assertIn("new-match", state[SENT_MATCHES_KEY])
+        self.assertEqual(state[PLAYER_ID], "new-match")
+        self.assertEqual(len(session.requests), 1)
+        self.assertTrue(session.requests[0]["url"].endswith("/editMessageText"))
+
+    def test_other_bad_request_preserves_pending_edit(self):
+        self.run_at(10000)
+        session = FakeHTTPSession([FakeResponse(400, {
+            "ok": False, "description": "Bad Request: chat not found",
+        })])
+        self.telegram = TelegramClient(session, "test-token", "123", 15)
+        self.assertEqual(self.run_at(24400), 1)
+        self.assertIn("new-match", load_state(self.path)[0][PENDING_MESSAGES_KEY])
 
     def test_expiry_stops_rating_requests_but_retries_failed_final_edit(self) -> None:
         self.run_at(10000)
