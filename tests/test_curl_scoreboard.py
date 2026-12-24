@@ -47,7 +47,60 @@ def browser_responses(match_id):
     ]
 
 
+def web_case(match_id):
+    body = scoreboard_case(match_id)[1]
+    for team in body["payload"]["cs2"]["teams"]:
+        for player in team["players"]:
+            player["playerId"] = player.pop("player_id")
+            stats = player["stats"]
+            stats["faceitRating"] = stats.pop("faceit_rating")
+            stats["faceitRatingSwing"] = stats.pop("faceit_rating_swing")
+    return body
+
+
 class CurlScoreboardTests(unittest.TestCase):
+    def test_bad_rating_falls_back_to_web_with_zero_swing(self):
+        bad = scoreboard_case("match")[1]
+        bad["payload"]["cs2"]["teams"][0]["players"][0]["stats"]["faceit_rating"] = "bad"
+        web = web_case("match")
+        web["payload"]["cs2"]["teams"][0]["players"][0]["stats"]["faceitRatingSwing"] = 0
+        direct = FakeCurlSession([FakeResponse(200, bad), FakeResponse(200, web)])
+        with tempfile.TemporaryDirectory() as directory, patch("bot.curl_requests.Session", return_value=direct):
+            config = replace(make_config(Path(directory) / "state.json"), flaresolverr_enabled=False)
+            provider = build_scoreboard_client(config, FakeHTTPSession([]))
+            self.assertEqual(provider.match_ratings("match", "cs2")[PLAYER_ID].swing, 0)
+            self.assertEqual(len(direct.requests), 2)
+
+    def test_rate_limit_survives_restart_and_resumes_with_api(self):
+        limited = FakeResponse(429, {})
+        limited.headers = {"Retry-After": "900"}
+        direct = FakeCurlSession([limited, FakeResponse(200, scoreboard_case("match")[1])])
+        with tempfile.TemporaryDirectory() as directory, patch("bot.curl_requests.Session", return_value=direct):
+            config = make_config(Path(directory) / "state.json")
+            browser = FakeHTTPSession([])
+            for now in (1000, 1300, 1899, 1900):
+                with patch("bot.time.time", return_value=now):
+                    provider = build_scoreboard_client(config, browser)
+                    self.assertEqual(bool(provider.match_ratings("match", "cs2")), now == 1900)
+            self.assertEqual(len(direct.requests), 2)
+            self.assertEqual(browser.requests, [])
+
+    def test_blocked_sources_show_error_then_edit_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state.json"
+            state.write_text(json.dumps({PLAYER_ID: "baseline"}))
+            config = replace(make_config(state), flaresolverr_enabled=False)
+            telegram = FakeTelegram()
+            direct = FakeCurlSession([FakeResponse(403, {}), FakeResponse(403, {}),
+                                      FakeResponse(200, scoreboard_case("match")[1])])
+            with patch("bot.curl_requests.Session", return_value=direct):
+                for _ in range(2):
+                    provider = build_scoreboard_client(config, FakeHTTPSession([]))
+                    self.assertEqual(run_once(config, FakeFaceit("match"), telegram, provider), 0)
+            self.assertEqual(len(telegram.messages), 1)
+            self.assertIn("Не удалось получить", telegram.messages[0])
+            self.assertIn("-6.15%", telegram.edits[0][1])
+
     def test_direct_scoreboard_delivers_missing_stats_and_ratings_in_order(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state.json"
@@ -89,7 +142,7 @@ class CurlScoreboardTests(unittest.TestCase):
                 state = Path(directory) / "state.json"
                 state.write_text(json.dumps({PLAYER_ID: "baseline"}))
                 browser = FakeHTTPSession(browser_responses("match"))
-                direct = FakeCurlSession(responses)
+                direct = FakeCurlSession(responses + [FakeResponse(503, {})])
                 telegram = FakeTelegram()
                 with patch("bot.curl_requests.Session", return_value=direct), patch("bot.time.sleep"):
                     config = make_config(state)
@@ -131,14 +184,14 @@ class CurlScoreboardTests(unittest.TestCase):
             self.assertEqual(cache_file.read_text(), cached)
             self.assertEqual(browser.requests, [])
 
-    def test_403_retry_delivers_missing_stats_without_browser_fallback(self):
+    def test_403_uses_web_json_then_prefers_direct_again(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state.json"
             state.write_text(json.dumps({PLAYER_ID: "baseline"}))
             browser = FakeHTTPSession([])
             direct = FakeCurlSession([
                 FakeResponse(403, {}),
-                FakeResponse(200, scoreboard_case("missing-match")[1]),
+                FakeResponse(200, web_case("missing-match")),
                 FakeResponse(200, scoreboard_case("next-match")[1]),
             ])
             config = replace(make_config(state), flaresolverr_enabled=False)
@@ -153,9 +206,11 @@ class CurlScoreboardTests(unittest.TestCase):
             self.assertIn("🔻 -6.15%", telegram.messages[0])
             self.assertEqual(json.loads(state.read_text())[PLAYER_ID], "next-match")
             self.assertEqual(len(direct.requests), 3)
-            self.assertEqual(direct.requests[0]["url"], direct.requests[1]["url"])
+            self.assertTrue(direct.requests[0]["url"].startswith("https://api.faceit.com/"))
+            self.assertTrue(direct.requests[1]["url"].startswith("https://www.faceit.com/api/"))
+            self.assertTrue(direct.requests[2]["url"].startswith("https://api.faceit.com/"))
             factory.assert_called_once()
-            sleep.assert_called_once_with(1)
+            sleep.assert_not_called()
             self.assertEqual(browser.requests, [])
             self.assertTrue(direct.closed)
 

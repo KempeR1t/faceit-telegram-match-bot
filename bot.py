@@ -20,6 +20,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
@@ -32,7 +33,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 BASE_DIR = Path(__file__).resolve().parent
 FACEIT_API_BASE = "https://open.faceit.com/data/v4"
 FACEIT_WEB_BASE = "https://www.faceit.com"
@@ -113,7 +114,7 @@ class Config:
             "REQUEST_TIMEOUT_SECONDS", default=15.0, minimum=1.0, maximum=120.0
         )
         flaresolverr_enabled = parse_bool_env(
-            "FLARESOLVERR_ENABLED", default=True
+            "FLARESOLVERR_ENABLED", default=False
         )
         curl_cffi_enabled = parse_bool_env("CURL_CFFI_ENABLED", default=True)
         flaresolverr_url = normalize_flaresolverr_url(
@@ -497,6 +498,10 @@ class FaceitClient:
         )
 
 
+def scoreboard_player_id(player: dict[str, Any]) -> Any:
+    return player.get("player_id", player.get("playerId"))
+
+
 def extract_faceit_ratings(
     payload: dict[str, Any], game_id: str
 ) -> dict[str, FaceitRating]:
@@ -522,15 +527,15 @@ def extract_faceit_ratings(
             if not isinstance(player, dict):
                 continue
             try:
-                player_id = str(UUID(str(player.get("player_id", "")).strip()))
+                player_id = str(UUID(str(scoreboard_player_id(player)).strip()))
             except ValueError:
                 continue
 
             stats = player.get("stats")
             if not isinstance(stats, dict):
                 continue
-            rating = finite_float(stats.get("faceit_rating"))
-            swing = finite_float(stats.get("faceit_rating_swing"))
+            rating = finite_float(stats.get("faceit_rating", stats.get("faceitRating")))
+            swing = finite_float(stats.get("faceit_rating_swing", stats.get("faceitRatingSwing")))
             if rating is None or swing is None:
                 continue
             ratings[player_id] = FaceitRating(rating=rating, swing=swing)
@@ -589,14 +594,14 @@ def scoreboard_match_stats(
             return None
         candidates = [team for team in teams if isinstance(team, dict)
                       and isinstance(team.get("players"), list)
-                      and all(isinstance(player, dict) and isinstance(player.get("player_id"), str)
+                      and all(isinstance(player, dict) and isinstance(scoreboard_player_id(player), str)
                               for player in team["players"])
-                      and {player.get("player_id") for player in team["players"]} == roster_ids]
+                      and {scoreboard_player_id(player) for player in team["players"]} == roster_ids]
         if len(candidates) != 1:
             return None
         players = []
         for player in candidates[0]["players"]:
-            player_id, stats = player.get("player_id"), player.get("stats")
+            player_id, stats = scoreboard_player_id(player), player.get("stats")
             if player_id in seen_players or not isinstance(stats, dict):
                 return None
             seen_players.add(player_id)
@@ -668,6 +673,14 @@ class FaceitScoreboardClient:
         self._session_creation_attempted = False
         self._session_id: str | None = None
         self._cache_file = cache_file
+        self.lookup_failures: set[str] = set()
+        self._cooldown_file = cache_file.with_name("scoreboard_retry.json") if cache_file else None
+        self._retry_at = 0.0
+        if self._cooldown_file and self._cooldown_file.exists():
+            try:
+                self._retry_at = finite_float(json.loads(self._cooldown_file.read_text())["until"]) or 0
+            except (OSError, ValueError, KeyError, TypeError):
+                LOGGER.warning("Invalid scoreboard cooldown file.")
         self._rating_cache = self._load_rating_cache()
         self._scoreboard_payloads: dict[str, dict[str, Any]] = {}
         self._curl_cffi_enabled = curl_cffi_enabled
@@ -927,9 +940,26 @@ class FaceitScoreboardClient:
                 time.sleep(self.SCOREBOARD_REQUEST_RETRY_SECONDS)
         return None
 
-    def _curl_scoreboard(self, match_id: str, game_id: str) -> dict[str, Any] | None:
+    def _rate_limited(self, retry_after: str | None) -> None:
+        now = time.time()
+        if retry_after and re.fullmatch(r"[0-9]{1,10}", retry_after):
+            delay = int(retry_after)
+        else:
+            try:
+                delay = parsedate_to_datetime(retry_after or "").timestamp() - now
+            except (ValueError, TypeError, OverflowError, OSError):
+                delay = 600
+        self._retry_at = now + max(300, delay)
+        LOGGER.warning("Scoreboard rate limit: pausing both sources for %.0fs.", self._retry_at - now)
+        if self._cooldown_file:
+            try:
+                save_state(self._cooldown_file, {"until": self._retry_at})
+            except (OSError, StateError):
+                LOGGER.warning("Could not save scoreboard cooldown.")
+
+    def _curl_scoreboard(self, match_id: str, game_id: str, base: str) -> dict[str, Any] | None:
         url = (
-            f"{FACEIT_STATS_API_BASE}/statistics/v1/"
+            f"{base}/statistics/v1/"
             f"{quote(game_id, safe='-_')}/matches/"
             f"{quote(match_id, safe='-')}/scoreboard-summary?statsType=2"
         )
@@ -941,52 +971,59 @@ class FaceitScoreboardClient:
                     trust_env=False,
                     curl_options={CurlOpt.IPRESOLVE: 1},
                 )
-            for request_attempt in range(2):
-                response = self._curl_session.get(
-                    url,
-                    headers={
-                        "Accept": "application/json",
-                        "Origin": FACEIT_WEB_BASE,
-                        "Referer": f"{FACEIT_WEB_BASE}/",
-                    },
-                    timeout=(10, self._request_timeout),
-                )
-                if response.status_code != 403 or request_attempt == 1:
-                    break
-                LOGGER.info(
-                    "curl_cffi received HTTP 403 for match %s; "
-                    "retrying once in the same session after 1 second.",
-                    match_id,
-                )
-                time.sleep(1)
-        except curl_requests.RequestsError as exc:
-            LOGGER.warning(
-                "curl_cffi scoreboard request failed for match %s after %.1fs (%s).",
-                match_id, time.monotonic() - started, type(exc).__name__,
+            response = self._curl_session.get(
+                url,
+                headers={"Accept": "application/json", "Origin": FACEIT_WEB_BASE,
+                         "Referer": f"{FACEIT_WEB_BASE}/"},
+                timeout=(10, self._request_timeout),
             )
+        except curl_requests.RequestsError as exc:
+            LOGGER.warning("%s network error for %s (%s).", base, match_id, type(exc).__name__)
             return None
 
-        LOGGER.info(
-            "curl_cffi scoreboard lookup for match %s: HTTP %s in %.2fs.",
-            match_id, response.status_code, time.monotonic() - started,
-        )
+        LOGGER.info("%s scoreboard lookup for match %s: HTTP %s in %.2fs.",
+                    base, match_id, response.status_code, time.monotonic() - started)
+        if response.status_code == 429:
+            self._rate_limited(response.headers.get("Retry-After"))
         if response.status_code != 200:
             return None
         try:
             payload = response.json()
         except ValueError:
-            LOGGER.warning("curl_cffi returned invalid scoreboard JSON for match %s.", match_id)
+            LOGGER.warning("%s invalid JSON for %s.", base, match_id)
             return None
         data = payload.get("payload") if isinstance(payload, dict) else None
         game = data.get(game_id) if isinstance(data, dict) else None
-        if (not isinstance(payload, dict) or payload.get("errors")
-                or not isinstance(data, dict) or data.get("id") != match_id
-                or not isinstance(game, dict) or not isinstance(game.get("teams"), list)):
-            LOGGER.warning(
-                "curl_cffi returned invalid or unavailable scoreboard data for match %s.",
-                match_id,
-            )
+        if isinstance(payload, dict) and payload.get("errors"):
+            errors = payload["errors"]
+            codes = [str(e["code"]) for e in errors if isinstance(e, dict)
+                     and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(e.get("code", "")))
+                     ] if isinstance(errors, list) else []
+            LOGGER.warning("%s FACEIT API error for %s: %s.", base, match_id, codes or "unknown")
             return None
+        teams = game.get("teams") if isinstance(game, dict) else None
+        if (not teams or not isinstance(teams, list) or data.get("id") != match_id
+                or any(not isinstance(team, dict) or not isinstance(team.get("players"), list)
+                       or not team["players"] for team in teams)):
+            LOGGER.warning("%s invalid scoreboard structure or match ID for %s.", base, match_id)
+            return None
+        for team in teams:
+            for player in team["players"]:
+                if not isinstance(player, dict) or not isinstance(player.get("stats"), dict):
+                    LOGGER.warning("%s invalid player structure for %s.", base, match_id)
+                    return None
+                try:
+                    UUID(str(scoreboard_player_id(player)).strip())
+                except ValueError:
+                    LOGGER.warning("%s invalid player ID for %s.", base, match_id)
+                    return None
+                stats = player["stats"]
+                for key, alias in (("faceit_rating", "faceitRating"),
+                                   ("faceit_rating_swing", "faceitRatingSwing")):
+                    value = stats.get(key, stats.get(alias))
+                    if value is not None and finite_float(value) is None:
+                        LOGGER.warning("%s invalid %s for %s.", base, key, match_id)
+                        return None
         return payload
 
     def _match_scoreboard(self, match_id: str, game_id: str) -> dict[str, Any] | None:
@@ -998,7 +1035,17 @@ class FaceitScoreboardClient:
             f"{quote(game_id, safe='-_')}/matches/"
             f"{quote(match_id, safe='-')}/scoreboard-summary?statsType=2"
         )
-        payload = self._curl_scoreboard(match_id, game_id) if self._curl_cffi_enabled else None
+        payload = None
+        if self._curl_cffi_enabled:
+            for base in (FACEIT_STATS_API_BASE, FACEIT_WEB_BASE + "/api"):
+                if time.time() < self._retry_at:
+                    LOGGER.info("Scoreboard cooldown active for %s.", match_id)
+                    return None
+                payload = self._curl_scoreboard(match_id, game_id, base)
+                if payload is not None:
+                    break
+            if time.time() < self._retry_at:
+                return None
         if payload is None and self._flaresolverr_enabled:
             if self._curl_cffi_enabled:
                 LOGGER.info("Falling back to FlareSolverr for match %s.", match_id)
@@ -1025,12 +1072,17 @@ class FaceitScoreboardClient:
         payload = self._match_scoreboard(match_id, game_id)
         cache_key = game_id + '/' + match_id
         if payload is None:
+            self.lookup_failures.add(match_id)
             self._destroy_session()
             cached = dict(self._rating_cache.get(cache_key, {}))
             if cached:
                 LOGGER.info('Using saved FACEIT Rating/Swing for %s player(s).', len(cached))
             return cached
-        ratings = self._remember_ratings(cache_key, extract_faceit_ratings(payload, game_id))
+        self.lookup_failures.discard(match_id)
+        fresh = extract_faceit_ratings(payload, game_id)
+        if not fresh:
+            LOGGER.info("Scoreboard available, no complete Rating/Swing pairs for %s.", match_id)
+        ratings = self._remember_ratings(cache_key, fresh)
         LOGGER.info("Loaded FACEIT Rating and Swing for %s player(s), match %s.", len(ratings), match_id)
         return ratings
 
@@ -1444,7 +1496,9 @@ def ratings_for_match(
     try:
         return provider.match_ratings(match_id, game_id)
     except Exception as exc:
-        LOGGER.warning("Optional Rating lookup failed (%s).", type(exc).__name__)
+        if isinstance(provider, FaceitScoreboardClient):
+            provider.lookup_failures.add(match_id)
+        LOGGER.warning("Optional Rating lookup failed for %s (%s).", match_id, type(exc).__name__)
         return {}
 
 
@@ -1465,6 +1519,12 @@ def tracked_match_players(stats: dict[str, Any], players: dict[str, str]) -> dic
     return {pid: name for pid, name in players.items() if pid in present}
 
 
+def waiting_status(provider: RatingProvider | None, match_id: str) -> str:
+    if isinstance(provider, FaceitScoreboardClient) and match_id in provider.lookup_failures:
+        return "Не удалось получить Rating и Swing. Повторим позже"
+    return "⏳ Rating и Swing рассчитываются"
+
+
 def update_pending_messages(
     config: Config, state: dict[str, Any], match_ids: list[str],
     telegram: TelegramClient, provider: RatingProvider | None,
@@ -1482,7 +1542,7 @@ def update_pending_messages(
             ratings.update(ratings_for_match(provider, match_id, item["game_id"]))
         complete = all(pid in ratings for pid in item["players"])
         status = None if complete else (
-            "Rating и Swing недоступны" if expired else "⏳ Rating и Swing рассчитываются"
+            "Rating и Swing недоступны" if expired else waiting_status(provider, match_id)
         )
         text = build_message(
             match_id, item["details"], item["stats"], item["players"],
@@ -1646,7 +1706,7 @@ def _run_once(
             config.game_id,
             config.timezone,
             faceit_ratings,
-            "⏳ Rating и Swing рассчитываются" if waiting else None,
+            waiting_status(flaresolverr, match_id) if waiting else None,
         )
         if message is None:
             had_error = True

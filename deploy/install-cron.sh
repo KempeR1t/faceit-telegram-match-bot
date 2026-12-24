@@ -17,7 +17,7 @@ awk -v app="$APP_DIR" '$0 == "# BEGIN CODEX MANAGED: faceit_bot" {skip=1; next}
      $0 == "# END CODEX MANAGED: faceit_bot" {skip=0; next}
      !skip && !index($0, app "/run_bot.sh") && !index($0, app "/deploy/run.sh") {print}' "$CURRENT" >"$NEW"
 printf '%s\n' '# BEGIN CODEX MANAGED: faceit_bot' \
- "*/10 * * * * $APP_DIR/deploy/run.sh" \
+ "*/5 * * * * $APP_DIR/deploy/run.sh" \
  '# END CODEX MANAGED: faceit_bot' >>"$NEW"
 crontab "$NEW"
-echo 'Managed cron installed: every 10 minutes. Empty Telegram token safely skips runs.'
+echo 'Managed cron installed: every 5 minutes. Empty Telegram token safely skips runs.'
