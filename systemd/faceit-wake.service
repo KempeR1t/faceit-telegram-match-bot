@@ -1,0 +1,8 @@
+[Unit]
+Description=Check tracked FACEIT history after a webhook
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=/usr/bin/sleep 3
+ExecStart=@APP@/deploy/run.sh
+NoNewPrivileges=yes

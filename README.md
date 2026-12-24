@@ -332,3 +332,24 @@ health marker успешного опроса — `~/.local/state/faceit_bot/las
 ```bash
 python -m unittest discover -s tests -q
 ```
+
+## События FACEIT на checker-pc
+
+Для этого сервера предусмотрен дополнительный запуск проверки истории из Webhooks.
+После штатного обновления запустите `./deploy/install-hook.sh`. Установщик не трогает
+firewall. До открытия TCP 8443 проверьте TLS и отказ на POST без секрета.
+В Developer Portal выберите User, Static list of other users, GUID из players.json,
+событие `match_status_finished`, URL `https://checker-pc.kemper1t.ru:8443/faceit`.
+Значение заголовка `X-Faceit-Secret` хранится в /etc/faceit-hook/secret (root, 0600).
+Не сохраняйте его в URL, репозитории и журналах.
+
+Сокет слушает IPv4. На одно соединение systemd запускает изолированный процесс
+с сертификатом и ключом из текущего каталога Caddy через LoadCredential.
+При изменении пути сертификата переустановите юниты. Контейнер менять не нужно.
+Приёмник хранит ID полученных матчей и время в SQLite 30 дней. Новое событие
+будит faceit-wake.path, который запускает штатную проверку через 3 секунды.
+Проверка использует обычную блокировку и историю отправок бота.
+При занятой блокировке или задержке индексации матч подхватывает cron.
+До подтверждения реальной доставки и отделения повторов Rating оставьте cron 5 минут.
+Отключение: `sudo systemctl disable --now faceit-hook.socket faceit-wake.path`
+и удаление только добавленного правила для TCP 8443.

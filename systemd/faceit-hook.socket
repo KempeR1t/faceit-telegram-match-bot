@@ -1,0 +1,15 @@
+[Unit]
+Description=FACEIT webhook TLS listener
+
+[Socket]
+ListenStream=0.0.0.0:8443
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=2
+Backlog=16
+TriggerLimitIntervalSec=0
+PollLimitIntervalSec=10s
+PollLimitBurst=12
+
+[Install]
+WantedBy=sockets.target

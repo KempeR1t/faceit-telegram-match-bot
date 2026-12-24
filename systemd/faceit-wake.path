@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch for an authenticated FACEIT match event
+[Path]
+PathChanged=/var/lib/faceit-hook/wake
+[Install]
+WantedBy=multi-user.target

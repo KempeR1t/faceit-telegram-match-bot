@@ -1,0 +1,28 @@
+[Unit]
+Description=FACEIT HTTPS event receiver
+[Service]
+User=faceit-hook
+StateDirectory=faceit-hook
+StateDirectoryMode=0700
+LoadCredential=secret:/etc/faceit-hook/secret
+LoadCredential=cert:@CERT@.crt
+LoadCredential=key:@CERT@.key
+StandardInput=socket
+StandardOutput=journal
+ExecStart=/usr/bin/python3 -IS /usr/local/lib/faceit-hook/faceit_hook.py
+RuntimeMaxSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=48M
+CPUQuota=25%
