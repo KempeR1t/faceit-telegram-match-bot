@@ -41,7 +41,10 @@ class DeploymentTests(unittest.TestCase):
             result = (home / "cron").read_text()
             self.assertEqual(result.count("# BEGIN CODEX MANAGED: faceit_bot"), 1)
             self.assertIn(other, result)
-            self.assertIn(f"*/5 * * * * {app}/deploy/run.sh", result)
+            self.assertEqual([line for line in result.splitlines() if "/deploy/run.sh" in line], [
+                f"0 * * * * {app}/deploy/run.sh",
+                f"5-59/5 * * * * {app}/deploy/run.sh --ratings-only",
+            ])
             self.assertNotIn("run_bot.sh", result)
             self.assertTrue(list((home / ".config/deployment-backups/faceit-bot-crontabs").iterdir()))
 

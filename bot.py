@@ -33,7 +33,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-VERSION = "1.9.2"
+VERSION = "1.10.0"
 BASE_DIR = Path(__file__).resolve().parent
 FACEIT_API_BASE = "https://open.faceit.com/data/v4"
 FACEIT_WEB_BASE = "https://www.faceit.com"
@@ -1595,6 +1595,7 @@ def run_once(
     faceit: FaceitClient,
     telegram: TelegramClient,
     flaresolverr: RatingProvider | None = None,
+    *, ratings_only: bool = False,
 ) -> int:
     # Hold the lock through browser cleanup as well as state updates.
     lock_path = config.state_file.with_suffix(config.state_file.suffix + ".lock")
@@ -1610,6 +1611,13 @@ def run_once(
             LOGGER.info("Another bot run is active; skipping this check.")
             return 0
         try:
+            if ratings_only:
+                state, _ = load_state(config.state_file)
+                pending = list(state.get(PENDING_MESSAGES_KEY, {}))
+                if not pending:
+                    return 0
+                ok = update_pending_messages(config, state, pending, telegram, flaresolverr)
+                return 0 if ok else 1
             return _run_once(config, faceit, telegram, flaresolverr)
         finally:
             if isinstance(flaresolverr, FaceitScoreboardClient):
@@ -1782,6 +1790,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="send one test message and exit",
     )
+    parser.add_argument(
+        "--ratings-only", action="store_true",
+        help="update queued messages without checking player history",
+    )
     parser.add_argument("--version", action="version", version=VERSION)
     return parser
 
@@ -1851,7 +1863,7 @@ def main(argv: list[str] | None = None) -> int:
             session, config.faceit_api_key, config.request_timeout
         )
         scoreboard = build_scoreboard_client(config, session)
-        return run_once(config, faceit, telegram, scoreboard)
+        return run_once(config, faceit, telegram, scoreboard, ratings_only=args.ratings_only)
     except StateError as exc:
         LOGGER.error("State error: %s", exc)
         return 2

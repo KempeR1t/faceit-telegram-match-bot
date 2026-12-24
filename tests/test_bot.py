@@ -827,6 +827,28 @@ class PendingMessageTests(unittest.TestCase):
         self.assertIn("<table bordered striped compact>", self.telegram.edits[0][1])
         self.assertIn("new-match", load_state(self.path)[0][PENDING_MESSAGES_KEY])
 
+    def test_ratings_only_never_polls_history_or_creates_a_baseline(self):
+        self.path.unlink()
+        self.assertEqual(run_once(self.config, None, self.telegram, self.provider,
+                                  ratings_only=True), 0)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.telegram.messages)
+        self.assertFalse(self.provider.requests)
+
+    def test_ratings_only_updates_without_discovering_new_match(self):
+        self.run_at(10000)
+        self.provider.ratings = {PLAYER_ID: FaceitRating(1.5, 0.0)}
+        for now, expected in [(10300, 0), (10600, 1), (11200, 1)]:
+            with patch("bot.time.time", return_value=now):
+                self.assertEqual(run_once(self.config, None, self.telegram, self.provider,
+                                          ratings_only=True), 0)
+            self.assertEqual(len(self.telegram.edits), expected)
+        self.assertEqual(len(self.telegram.messages), 1)
+        self.assertEqual(load_state(self.path)[0][PLAYER_ID], "new-match")
+        self.faceit = FakeFaceit("next-match")
+        self.run_at(11201)
+        self.assertEqual(len(self.telegram.messages), 2)
+
     def test_rating_interval_persists_across_runs_and_legacy_state(self):
         self.run_at(10000)
         state, _ = load_state(self.path)
