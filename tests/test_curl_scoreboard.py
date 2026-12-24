@@ -59,6 +59,49 @@ def web_case(match_id):
 
 
 class CurlScoreboardTests(unittest.TestCase):
+    def test_challenge_backoff_shared_across_matches_and_resets_after_success(self):
+        challenge = FakeResponse(403, {})
+        challenge.headers = {"cf-mitigated": "challenge"}
+        html = FakeResponse(200, {})
+        html.headers = {"content-type": "text/html; charset=UTF-8"}
+        html.text = "<script src='/cdn-cgi/challenge-platform/test'></script>"
+        direct = FakeCurlSession([challenge, html] * 4 + [
+            challenge, FakeResponse(200, web_case("ok")), challenge, html,
+        ])
+        with tempfile.TemporaryDirectory() as directory, patch("bot.curl_requests.Session", return_value=direct):
+            config = replace(make_config(Path(directory) / "state.json"), flaresolverr_enabled=False)
+            for now, delay in [(1000, 600), (1600, 1200), (2800, 1800), (4600, 1800),
+                               (6400, 0), (6401, 600)]:
+                with patch("bot.time.time", return_value=now), self.assertLogs("faceit_match_bot") as logs:
+                    client = build_scoreboard_client(config, FakeHTTPSession([]))
+                    result = client.match_ratings("match" if delay else "ok", "cs2")
+                    self.assertEqual(bool(result), not delay)
+                    self.assertIn("Cloudflare challenge", " ".join(logs.output))
+                if delay:
+                    before = len(direct.requests)
+                    with patch("bot.time.time", return_value=now + delay - 1):
+                        other = build_scoreboard_client(config, FakeHTTPSession([]))
+                        self.assertEqual(other.match_ratings("other", "cs2"), {})
+                        self.assertEqual(len(direct.requests), before)
+            self.assertEqual(len(direct.requests), 12)
+
+    def test_skipped_check_does_not_delay_pending_edit(self):
+        limited = FakeResponse(429, {})
+        limited.headers = {"Retry-After": "900"}
+        direct = FakeCurlSession([limited, FakeResponse(200, scoreboard_case("match")[1])])
+        with tempfile.TemporaryDirectory() as directory, patch("bot.curl_requests.Session", return_value=direct):
+            state = Path(directory) / "state.json"
+            state.write_text(json.dumps({PLAYER_ID: "baseline"}))
+            config = replace(make_config(state), flaresolverr_enabled=False)
+            telegram = FakeTelegram()
+            for now in (10000, 10600, 10900):
+                with patch("bot.time.time", return_value=now):
+                    client = build_scoreboard_client(config, FakeHTTPSession([]))
+                    self.assertEqual(run_once(config, FakeFaceit("match"), telegram, client), 0)
+                    self.assertEqual(len(telegram.edits), int(now == 10900))
+            self.assertEqual(len(telegram.messages), 1)
+            self.assertEqual(len(direct.requests), 2)
+
     def test_bad_rating_falls_back_to_web_with_zero_swing(self):
         bad = scoreboard_case("match")[1]
         bad["payload"]["cs2"]["teams"][0]["players"][0]["stats"]["faceit_rating"] = "bad"

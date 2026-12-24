@@ -647,6 +647,10 @@ def decode_flaresolverr_json(body: Any) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+class ScoreboardChallenge(Exception):
+    """The scoreboard returned a Cloudflare challenge instead of match data."""
+
+
 class FaceitScoreboardClient:
     """Fetch scoreboard data directly, with an optional browser fallback."""
 
@@ -677,9 +681,14 @@ class FaceitScoreboardClient:
         self._cache_file = cache_file
         self._cooldown_file = cache_file.with_name("scoreboard_retry.json") if cache_file else None
         self._retry_at = 0.0
+        self._challenge_count = 0
         if self._cooldown_file and self._cooldown_file.exists():
             try:
-                self._retry_at = finite_float(json.loads(self._cooldown_file.read_text())["until"]) or 0
+                saved = json.loads(self._cooldown_file.read_text())
+                self._retry_at = finite_float(saved["until"]) or 0
+                count = saved.get("challenges", 0)
+                if isinstance(count, int) and 0 < count <= 3 and time.time() < self._retry_at + 3600:
+                    self._challenge_count = count
             except (OSError, ValueError, KeyError, TypeError):
                 LOGGER.warning("Invalid scoreboard cooldown file.")
         self._rating_cache = self._load_rating_cache()
@@ -952,11 +961,20 @@ class FaceitScoreboardClient:
                 delay = 600
         self._retry_at = now + max(300, delay)
         LOGGER.warning("Scoreboard rate limit: pausing both sources for %.0fs.", self._retry_at - now)
+        self._challenge_count = 0
+        self._save_cooldown()
+
+    def _save_cooldown(self) -> None:
         if self._cooldown_file:
             try:
-                save_state(self._cooldown_file, {"until": self._retry_at})
+                save_state(self._cooldown_file, {
+                    "until": self._retry_at, "challenges": self._challenge_count,
+                })
             except (OSError, StateError):
                 LOGGER.warning("Could not save scoreboard cooldown.")
+
+    def scoreboard_paused(self) -> bool:
+        return self._curl_cffi_enabled and time.time() < self._retry_at
 
     def _curl_scoreboard(self, match_id: str, game_id: str, base: str) -> dict[str, Any] | None:
         url = (
@@ -986,6 +1004,14 @@ class FaceitScoreboardClient:
                     base, match_id, response.status_code, time.monotonic() - started)
         if response.status_code == 429:
             self._rate_limited(response.headers.get("Retry-After"))
+            return None
+        headers = getattr(response, "headers", {})
+        if (headers.get("cf-mitigated", "").lower() == "challenge"
+                or (response.status_code in (200, 403, 503)
+                    and "text/html" in headers.get("content-type", "").lower()
+                    and "/cdn-cgi/challenge-platform/" in response.text)):
+            LOGGER.warning("%s Cloudflare challenge for match %s.", base, match_id)
+            raise ScoreboardChallenge
         if response.status_code != 200:
             return None
         try:
@@ -1038,13 +1064,30 @@ class FaceitScoreboardClient:
         )
         payload = None
         if self._curl_cffi_enabled:
-            for base in (FACEIT_STATS_API_BASE, FACEIT_WEB_BASE + "/api"):
+            sources = (FACEIT_STATS_API_BASE, FACEIT_WEB_BASE + "/api")
+            challenges = 0
+            for base in sources:
                 if time.time() < self._retry_at:
                     LOGGER.info("Scoreboard cooldown active for %s.", match_id)
                     return None
-                payload = self._curl_scoreboard(match_id, game_id, base)
+                try:
+                    payload = self._curl_scoreboard(match_id, game_id, base)
+                except ScoreboardChallenge:
+                    challenges += 1
+                    continue
                 if payload is not None:
+                    if self._challenge_count:
+                        self._challenge_count = 0
+                        self._retry_at = 0
+                        self._save_cooldown()
                     break
+            if challenges == len(sources):
+                self._challenge_count = min(3, self._challenge_count + 1)
+                delay = RATING_CHECK_INTERVAL_SECONDS * self._challenge_count
+                self._retry_at = time.time() + delay
+                self._save_cooldown()
+                LOGGER.warning("Both scoreboard sources challenged; pausing for %ss.", delay)
+                return None
             if time.time() < self._retry_at:
                 return None
         if payload is None and self._flaresolverr_enabled:
@@ -1549,6 +1592,8 @@ def update_pending_messages(
             # own cadence, including after a restart or an unsuccessful lookup.
             last = float(item.get("last_rating_check", item["sent_at"]))
             if now < last + RATING_CHECK_INTERVAL_SECONDS:
+                continue
+            if isinstance(provider, FaceitScoreboardClient) and provider.scoreboard_paused():
                 continue
             item["last_rating_check"] = now
             ratings.update(ratings_for_match(provider, match_id, item["game_id"]))
