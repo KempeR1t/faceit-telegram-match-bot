@@ -269,17 +269,19 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("<b>map</b>", message)
         self.assertEqual(message.count("<tr>"), 2)
 
-    def test_table_missing_ratings_use_merged_status_or_dashes(self) -> None:
+    def test_missing_ratings_hide_columns_and_show_one_note(self) -> None:
         faceit = FakeFaceit("test-match")
         args = (
             "test-match", faceit.match_details("test-match"),
             faceit.match_stats("test-match"), {PLAYER_ID: "Player"},
             "cs2", ZoneInfo("UTC"),
         )
-        waiting = build_message(*args, rating_status="⏳ Rating и Swing рассчитываются")
-        self.assertIn('<td colspan="2">⏳ Rating и Swing рассчитываются</td>', waiting)
+        waiting = build_message(*args, rating_status="⏳ Rating и Swing ожидаются")
+        self.assertIn("</table><p>⏳ Rating и Swing ожидаются</p>", waiting)
+        self.assertNotIn("<th>Rating</th>", waiting)
+        self.assertEqual(waiting.count("<th>"), 5)
         self.assertIn("<td>20/10</td>", waiting)
-        self.assertIn("<td>—</td><td>—</td>", build_message(*args))
+        self.assertNotIn("<th>Swing</th>", build_message(*args))
 
     def test_wide_table_has_one_row_per_player_and_escapes_values(self) -> None:
         faceit = FakeFaceit("test-match")
@@ -294,9 +296,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("<th>Rating</th><th>Swing</th><th>K/D</th><th>K/D Ratio</th>", text)
         self.assertIn("<td>Player&lt;One&gt;</td><td>🟢 1.55</td><td>🔻 -1.00%</td><td>20/10</td>", text)
         self.assertIn("<td>&lt;bad&gt;</td>", text)
-        self.assertIn("<td>—</td><td>—</td>", build_message(*args))
-        waiting = build_message(*args, rating_status="⏳ Rating и Swing рассчитываются")
-        self.assertIn('<td colspan="2">⏳ Rating и Swing рассчитываются</td>', waiting)
+        self.assertNotIn("<th>Swing</th>", build_message(*args))
+        waiting = build_message(*args, rating_status="⏳ Rating и Swing ожидаются")
+        self.assertIn("</table><p>⏳ Rating и Swing ожидаются</p>", waiting)
+        self.assertNotIn("<th>Rating</th>", waiting)
+        self.assertEqual(waiting.count("<th>"), 5)
         self.assertIn("<td>20/10</td>", waiting)
 
     def test_extract_faceit_ratings(self) -> None:
@@ -783,7 +787,7 @@ class PendingMessageTests(unittest.TestCase):
 
     def test_updates_original_message_after_restart_without_resending(self) -> None:
         self.assertEqual(self.run_at(10000), 0)
-        self.assertIn("⏳ Rating и Swing рассчитываются", self.telegram.messages[0])
+        self.assertIn("⏳ Rating и Swing ожидаются", self.telegram.messages[0])
         state, _ = load_state(self.path)
         self.assertEqual(state[PLAYER_ID], "new-match")
         self.assertEqual(state[PENDING_MESSAGES_KEY]["new-match"]["message_id"], 1)
@@ -792,7 +796,7 @@ class PendingMessageTests(unittest.TestCase):
         self.assertEqual(len(self.telegram.messages), 1)
         self.assertEqual(self.telegram.edits[0][0], 1)
         self.assertIn("<td>+0.00%</td>", self.telegram.edits[0][1])
-        self.assertNotIn("рассчитываются", self.telegram.edits[0][1])
+        self.assertNotIn("ожидаются", self.telegram.edits[0][1])
         state, _ = load_state(self.path)
         self.assertEqual(state[PENDING_MESSAGES_KEY], {})
         self.run_at(11800)
@@ -814,7 +818,7 @@ class PendingMessageTests(unittest.TestCase):
         self.run_at(10000)
         state, _ = load_state(self.path)
         state[PENDING_MESSAGES_KEY]["new-match"]["last_text"] = (
-            "🎮 <b>Матч на FACEIT завершён!</b>\n• ⏳ Rating и Swing рассчитываются"
+            "🎮 <b>Матч на FACEIT завершён!</b>\n• ⏳ Rating и Swing ожидаются"
         )
         self.path.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(self.run_at(10900), 0)
@@ -822,6 +826,27 @@ class PendingMessageTests(unittest.TestCase):
         self.assertEqual(self.telegram.edits[0][0], 1)
         self.assertIn("<table bordered striped compact>", self.telegram.edits[0][1])
         self.assertIn("new-match", load_state(self.path)[0][PENDING_MESSAGES_KEY])
+
+    def test_rating_interval_persists_across_runs_and_legacy_state(self):
+        self.run_at(10000)
+        state, _ = load_state(self.path)
+        del state[PENDING_MESSAGES_KEY]["new-match"]["last_rating_check"]
+        self.path.write_text(json.dumps(state))
+        for now, expected in [(10300, 1), (10599, 1), (10600, 2), (10900, 2), (11200, 3)]:
+            self.assertEqual(self.run_at(now), 0)
+            self.assertEqual(len(self.provider.requests), expected)
+        self.assertEqual(len(self.telegram.messages), 1)
+        self.assertFalse(self.telegram.edits)
+
+    def test_new_match_is_immediate_while_old_ratings_wait(self):
+        self.run_at(10000)
+        self.faceit = FakeFaceit("next-match")
+        self.run_at(10100)
+        self.assertEqual(len(self.telegram.messages), 2)
+        self.assertEqual(len(self.provider.requests), 2)
+        self.run_at(10600)
+        self.assertEqual(self.provider.requests[-1][0], "new-match")
+        self.assertEqual(len(self.provider.requests), 3)
 
     def test_unchanged_pending_message_is_not_edited(self) -> None:
         self.run_at(10000)
@@ -832,7 +857,7 @@ class PendingMessageTests(unittest.TestCase):
     def test_complete_initial_ratings_do_not_create_update_job(self) -> None:
         self.provider.ratings = {PLAYER_ID: FaceitRating(1.5, 0.0)}
         self.run_at(10000)
-        self.assertNotIn("рассчитываются", self.telegram.messages[0])
+        self.assertNotIn("ожидаются", self.telegram.messages[0])
         self.assertNotIn(PENDING_MESSAGES_KEY, load_state(self.path)[0])
         self.run_at(10900)
         self.assertEqual(len(self.provider.requests), 1)
@@ -847,7 +872,7 @@ class PendingMessageTests(unittest.TestCase):
     def test_disabled_flaresolverr_does_not_add_waiting_marker(self) -> None:
         self.provider = None
         self.run_at(10000)
-        self.assertNotIn("рассчитываются", self.telegram.messages[0])
+        self.assertNotIn("ожидаются", self.telegram.messages[0])
         self.assertNotIn(PENDING_MESSAGES_KEY, load_state(self.path)[0])
 
     def test_missing_telegram_message_stops_edits_without_resending(self):
@@ -929,17 +954,21 @@ class PendingMessageTests(unittest.TestCase):
         })
         with patch.object(self.faceit, "match_stats", return_value=stats):
             self.run_at(10000)
+        self.assertEqual(self.telegram.messages[0].count("ожидаются"), 1)
+        self.assertNotIn("<th>Swing</th>", self.telegram.messages[0])
         self.provider.ratings = {SECOND_PLAYER_ID: FaceitRating(3.0, 0.0)}
         self.run_at(10900)
         text = self.telegram.edits[-1][1]
         self.assertLess(text.index(">Second</td>"), text.index(">First</td>"))
-        self.assertEqual(text.count("рассчитываются"), 1)
+        self.assertEqual(text.count("ожидаются"), 1)
+        self.assertIn("<th>Rating</th><th>Swing</th>", text)
+        self.assertIn("<td>—</td><td>—</td>", text)
         self.provider.ratings = {PLAYER_ID: FaceitRating(1.1, -0.01)}
         self.run_at(11800)
         text = self.telegram.edits[-1][1]
         self.assertIn("<td>🟠 3.00</td>", text)
         self.assertIn("<td>⚪ 1.10</td>", text)
-        self.assertNotIn("рассчитываются", text)
+        self.assertNotIn("ожидаются", text)
         self.assertEqual(load_state(self.path)[0][PENDING_MESSAGES_KEY], {})
 
     def test_queue_keeps_original_chat_after_config_changes(self) -> None:

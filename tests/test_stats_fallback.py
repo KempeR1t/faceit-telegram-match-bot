@@ -157,4 +157,4 @@ class StatsFallbackTests(unittest.TestCase):
             self.assertEqual(saved[PLAYER_ID], 'next-match')
             self.assertEqual(saved[PENDING_MESSAGES_KEY]['missing-match']['message_id'], 1)
             self.assertIn('12/28', telegram.messages[0])
-            self.assertIn('рассчитываются', telegram.messages[0])
+            self.assertIn('ожидаются', telegram.messages[0])

@@ -33,12 +33,14 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 BASE_DIR = Path(__file__).resolve().parent
 FACEIT_API_BASE = "https://open.faceit.com/data/v4"
 FACEIT_WEB_BASE = "https://www.faceit.com"
 FACEIT_STATS_API_BASE = "https://api.faceit.com"
 TELEGRAM_API_BASE = "https://api.telegram.org"
+RATING_CHECK_INTERVAL_SECONDS = 10 * 60
+RATING_WAITING = "⏳ Rating и Swing ожидаются"
 RATING_UPDATE_WINDOW_SECONDS = 4 * 60 * 60
 PENDING_MESSAGES_KEY = "__pending_messages__"
 SENT_MATCHES_KEY = "__sent_matches__"
@@ -673,7 +675,6 @@ class FaceitScoreboardClient:
         self._session_creation_attempted = False
         self._session_id: str | None = None
         self._cache_file = cache_file
-        self.lookup_failures: set[str] = set()
         self._cooldown_file = cache_file.with_name("scoreboard_retry.json") if cache_file else None
         self._retry_at = 0.0
         if self._cooldown_file and self._cooldown_file.exists():
@@ -1072,13 +1073,11 @@ class FaceitScoreboardClient:
         payload = self._match_scoreboard(match_id, game_id)
         cache_key = game_id + '/' + match_id
         if payload is None:
-            self.lookup_failures.add(match_id)
             self._destroy_session()
             cached = dict(self._rating_cache.get(cache_key, {}))
             if cached:
                 LOGGER.info('Using saved FACEIT Rating/Swing for %s player(s).', len(cached))
             return cached
-        self.lookup_failures.discard(match_id)
         fresh = extract_faceit_ratings(payload, game_id)
         if not fresh:
             LOGGER.info("Scoreboard available, no complete Rating/Swing pairs for %s.", match_id)
@@ -1223,6 +1222,7 @@ def valid_pending_messages(value: Any) -> bool:
             return False
         if (type(item.get("message_id")) is not int or item["message_id"] <= 0
                 or finite_float(item.get("sent_at")) is None
+                or ("last_rating_check" in item and finite_float(item["last_rating_check"]) is None)
                 or not all(isinstance(item.get(key), str) for key in
                            ("chat_id", "game_id", "timezone", "last_text"))):
             return False
@@ -1412,6 +1412,9 @@ def build_message(
         LOGGER.warning("FACEIT match statistics do not contain team data.")
         return None
 
+    visible_ids = tracked_match_players(stats_data, players)
+    show_ratings = any(pid in (faceit_ratings or {}) for pid in visible_ids)
+    missing = any(pid not in (faceit_ratings or {}) for pid in visible_ids)
     player_order = {player_id: index for index, player_id in enumerate(players)}
     player_blocks: list[tuple[float, int, str]] = []
     tracked_player_wins: dict[str, bool] = {}
@@ -1439,9 +1442,7 @@ def build_message(
                 player_stats = {}
             nickname = escaped(players[player_id])
             player_rating = (faceit_ratings or {}).get(player_id)
-            rating_line = format_faceit_rating(player_rating)
-            if player_rating is None and rating_status:
-                rating_line = f'<td colspan="2">{escaped(rating_status)}</td>'
+            rating_line = format_faceit_rating(player_rating) if show_ratings else ""
             kd_value = finite_float(player_stats.get("K/D Ratio"))
             sort_value = (
                 player_rating.rating
@@ -1484,16 +1485,18 @@ def build_message(
         f"https://www.faceit.com/ru/{quote(game_id, safe='-_')}/room/"
         f"{quote(match_id, safe='-')}/scoreboard"
     )
+    rating_columns = "<th>Rating</th><th>Swing</th>" if show_ratings else ""
+    status_note = f"<p>{escaped(rating_status)}</p>" if missing and rating_status else ""
     table_header = (
-        '<table bordered striped compact><tr><th>Игрок</th><th>Rating</th>'
-        '<th>Swing</th><th>K/D</th><th>K/D Ratio</th><th>ADR</th><th>MVP</th></tr>'
+        f'<table bordered striped compact><tr><th>Игрок</th>{rating_columns}'
+        '<th>K/D</th><th>K/D Ratio</th><th>ADR</th><th>MVP</th></tr>'
     )
     return (
         f"<h2>🎮 {escaped(map_name)} · {escaped(match_score)}</h2>"
         f"<p>⏱ {escaped(start_text)}–{escaped(end_text)} · {escaped(duration_text)}<br>"
         f"🏁 Результат: {match_result}</p>"
         f"{table_header}"
-        f"{''.join(block for _, _, block in player_blocks)}</table>"
+        f"{''.join(block for _, _, block in player_blocks)}</table>{status_note}"
         f"<p>🔗 <a href=\"{escaped(room_url)}\">Открыть scoreboard</a></p>"
     )
 
@@ -1506,8 +1509,6 @@ def ratings_for_match(
     try:
         return provider.match_ratings(match_id, game_id)
     except Exception as exc:
-        if isinstance(provider, FaceitScoreboardClient):
-            provider.lookup_failures.add(match_id)
         LOGGER.warning("Optional Rating lookup failed for %s (%s).", match_id, type(exc).__name__)
         return {}
 
@@ -1529,12 +1530,6 @@ def tracked_match_players(stats: dict[str, Any], players: dict[str, str]) -> dic
     return {pid: name for pid, name in players.items() if pid in present}
 
 
-def waiting_status(provider: RatingProvider | None, match_id: str) -> str:
-    if isinstance(provider, FaceitScoreboardClient) and match_id in provider.lookup_failures:
-        return "Не удалось получить Rating и Swing. Повторим позже"
-    return "⏳ Rating и Swing рассчитываются"
-
-
 def update_pending_messages(
     config: Config, state: dict[str, Any], match_ids: list[str],
     telegram: TelegramClient, provider: RatingProvider | None,
@@ -1543,16 +1538,23 @@ def update_pending_messages(
     success = True
     for match_id in match_ids:
         item = pending[match_id]
-        expired = time.time() >= float(item["sent_at"]) + RATING_UPDATE_WINDOW_SECONDS
+        now = time.time()
+        expired = now >= float(item["sent_at"]) + RATING_UPDATE_WINDOW_SECONDS
         ratings = {
             pid: FaceitRating(float(values["rating"]), float(values["swing"]))
             for pid, values in item["ratings"].items()
         }
         if not expired and not all(pid in ratings for pid in item["players"]):
+            # A webhook may wake us between cron runs. Keep each match on its
+            # own cadence, including after a restart or an unsuccessful lookup.
+            last = float(item.get("last_rating_check", item["sent_at"]))
+            if now < last + RATING_CHECK_INTERVAL_SECONDS:
+                continue
+            item["last_rating_check"] = now
             ratings.update(ratings_for_match(provider, match_id, item["game_id"]))
         complete = all(pid in ratings for pid in item["players"])
         status = None if complete else (
-            "Rating и Swing недоступны" if expired else waiting_status(provider, match_id)
+            "Rating и Swing недоступны" if expired else RATING_WAITING
         )
         text = build_message(
             match_id, item["details"], item["stats"], item["players"],
@@ -1710,6 +1712,7 @@ def _run_once(
                 break
             LOGGER.info("Using scoreboard fallback statistics for match %s.", match_id)
 
+        checked_at = time.time()
         faceit_ratings = ratings_for_match(flaresolverr, match_id, config.game_id)
         match_players = tracked_match_players(stats_data, config.players)
         waiting = flaresolverr is not None and any(
@@ -1724,7 +1727,7 @@ def _run_once(
             config.game_id,
             config.timezone,
             faceit_ratings,
-            waiting_status(flaresolverr, match_id) if waiting else None,
+            RATING_WAITING if waiting else None,
         )
         if message is None:
             had_error = True
@@ -1739,6 +1742,7 @@ def _run_once(
             pending[match_id] = {
                 "message_id": message_id, "chat_id": config.telegram_chat_id,
                 "sent_at": time.time(), "game_id": config.game_id,
+                "last_rating_check": checked_at,
                 "timezone": config.timezone_name, "details": match_details,
                 "stats": stats_data, "players": match_players, "last_text": message,
                 "ratings": {

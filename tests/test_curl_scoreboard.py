@@ -94,11 +94,15 @@ class CurlScoreboardTests(unittest.TestCase):
             direct = FakeCurlSession([FakeResponse(403, {}), FakeResponse(403, {}),
                                       FakeResponse(200, scoreboard_case("match")[1])])
             with patch("bot.curl_requests.Session", return_value=direct):
-                for _ in range(2):
-                    provider = build_scoreboard_client(config, FakeHTTPSession([]))
-                    self.assertEqual(run_once(config, FakeFaceit("match"), telegram, provider), 0)
+                for now in (10000, 10300, 10600):
+                    with patch("bot.time.time", return_value=now):
+                        provider = build_scoreboard_client(config, FakeHTTPSession([]))
+                        self.assertEqual(run_once(config, FakeFaceit("match"), telegram, provider), 0)
+                        if now == 10300:
+                            self.assertEqual(len(direct.requests), 2)
+                            self.assertFalse(telegram.edits)
             self.assertEqual(len(telegram.messages), 1)
-            self.assertIn("Не удалось получить", telegram.messages[0])
+            self.assertIn("⏳ Rating и Swing ожидаются", telegram.messages[0])
             self.assertIn("-6.15%", telegram.edits[0][1])
 
     def test_direct_scoreboard_delivers_missing_stats_and_ratings_in_order(self):
@@ -226,14 +230,14 @@ class CurlScoreboardTests(unittest.TestCase):
             browser = FakeHTTPSession([])
             telegram = FakeTelegram()
             config = make_config(state)
-            for response in [payload, scoreboard_case("match")[1]]:
+            for now, response in [(10000, payload), (10600, scoreboard_case("match")[1])]:
                 direct = FakeCurlSession([FakeResponse(200, response)])
-                with patch("bot.curl_requests.Session", return_value=direct):
+                with patch("bot.curl_requests.Session", return_value=direct), patch("bot.time.time", return_value=now):
                     provider = build_scoreboard_client(config, browser)
                     self.assertEqual(run_once(config, FakeFaceit("match"), telegram, provider), 0)
 
             self.assertEqual(len(telegram.messages), 1)
-            self.assertIn("рассчитываются", telegram.messages[0])
+            self.assertIn("ожидаются", telegram.messages[0])
             self.assertEqual(len(telegram.edits), 1)
             self.assertIn("🔻 -6.15%", telegram.edits[0][1])
             self.assertEqual(json.loads(state.read_text())[PENDING_MESSAGES_KEY], {})
